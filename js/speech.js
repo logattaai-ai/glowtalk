@@ -1,3 +1,5 @@
+import { inArtifact } from './env.js';
+
 const synthesis = globalThis.speechSynthesis;
 const Recognition = globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition;
 let speechRun;
@@ -19,8 +21,9 @@ refreshVoices();
 
 export const canSpeak = () => Boolean(synthesis && availableVoices.length);
 export const isSpeaking = () => Boolean(speechRun);
-export const canRecognize = () => Boolean(Recognition);
-export const canRecord = () => Boolean(globalThis.MediaRecorder && navigator.mediaDevices?.getUserMedia);
+// claude.ai のページではマイクを使えないため、音声認識と録音はオフにする。
+export const canRecognize = () => !inArtifact && Boolean(Recognition);
+export const canRecord = () => !inArtifact && Boolean(globalThis.MediaRecorder && navigator.mediaDevices?.getUserMedia);
 
 export function stopSpeech() {
   const run = speechRun;

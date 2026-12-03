@@ -1,7 +1,10 @@
 import { PHRASES, SCENARIOS, SHADOW } from './data.js';
+import { capability, inArtifact, withTimeout } from './env.js';
 
 const STATE_KEY = 'glowtalk_state';
 const DEVICE_KEY = 'glowtalk_device';
+const UNSYNCED_KEY = 'glowtalk_unsynced';
+const DOC_LIMIT = 240 * 1024;
 const DAY_MS = 86400000;
 const MAX_RECORDING = 5 * 1024 * 1024;
 export const BACKUP_LIMIT = 80 * 1024 * 1024;
@@ -77,6 +80,10 @@ function warn(message) {
   window.dispatchEvent(new Event('glowtalk-warning'));
 }
 
+function unwarn(message) {
+  if (warnings.delete(message)) window.dispatchEvent(new Event('glowtalk-warning'));
+}
+
 export function storageWarnings() {
   return [...warnings];
 }
@@ -86,8 +93,18 @@ function readLocal(key) {
     const raw = localStorage.getItem(key);
     return raw ? JSON.parse(raw) : null;
   } catch {
-    warn('ブラウザの保存データを読み込めません。保存できない場合は、この画面を閉じると変更が失われます。');
+    if (!inArtifact) warn('ブラウザの保存データを読み込めません。保存できない場合は、この画面を閉じると変更が失われます。');
     return null;
+  }
+}
+
+function writeLocal(key, value) {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -122,15 +139,13 @@ export const state = hydrate(readLocal(STATE_KEY), dateKey());
 
 export function flush() {
   clearTimeout(saveTimer);
-  try {
-    localStorage.setItem(DEVICE_KEY, JSON.stringify(device));
-  } catch {
-    warn('APIキーやテーマなど、このブラウザの設定を保存できません。');
-  }
-  try {
-    localStorage.setItem(STATE_KEY, JSON.stringify(state));
-  } catch {
+  if (!writeLocal(DEVICE_KEY, device) && !inArtifact) warn('APIキーやテーマなど、このブラウザの設定を保存できません。');
+  if (!writeLocal(STATE_KEY, state) && !inArtifact) {
     warn('ブラウザに保存されません。画面を閉じる前に、設定からバックアップを書き出してください。');
+  }
+  if (remote && remoteBehind(remote)) {
+    writeLocal(UNSYNCED_KEY, { base: remote.seen });
+    queueRemote();
   }
 }
 
@@ -139,10 +154,192 @@ export function save() {
   saveTimer = setTimeout(flush, 300);
 }
 
-window.addEventListener('pagehide', flush);
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) flush();
+window.addEventListener('pagehide', () => {
+  flush();
+  pushRemote();
 });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    flush();
+    pushRemote();
+  } else {
+    refreshRemote();
+  }
+});
+
+// ---- claude.ai 版：Claude アカウント（db）への保存 ----
+// 学習データ（会話履歴以外）は data/users/<id>/state に 1 件、
+// AI 会話は 1 会話 1 件で data/users/<id>/state/conversations/<会話id> に保存する。
+
+const WRITER = newId();
+const REMOTE_OFF = 'この表示ではClaudeアカウントに保存できません。学習の記録はこの端末のブラウザにだけ保存されます。';
+const REMOTE_LOAD = 'Claudeアカウントの学習データを読み込めませんでした。この端末に残っている内容で表示しています（この状態での変更はアカウントに保存されません）。ページを開き直すと、もう一度読み込みます。';
+const REMOTE_RETRY = 'Claudeアカウントへの保存に失敗しました。次に記録が変わったときに、もう一度保存します。';
+const REMOTE_FULL = 'Claudeアカウントに保存できる容量を超えました。不要なマイフレーズを減らすか、設定からバックアップをコピーしてください。';
+const REMOTE_GONE = 'Claudeアカウントへの保存が使えなくなりました。学習の記録はこの端末のブラウザにだけ保存されます。';
+let remote = null;
+let remoteTimer;
+let pumping = false;
+let pumpAgain = false;
+let lastAt = 0;
+
+const mainJson = () => {
+  const { aiHist, ...rest } = state;
+  return JSON.stringify(rest);
+};
+// この端末の記録に、まだアカウントへ保存していない変更があるか。
+const remoteBehind = target => mainJson() !== target.main || state.aiHist.length !== target.conversations.size
+  || state.aiHist.some(item => target.conversations.get(item.id) !== JSON.stringify(item));
+const bytes = text => text.length * 3 <= DOC_LIMIT ? text.length : new TextEncoder().encode(text).length;
+const plain = value => JSON.parse(JSON.stringify(value));
+
+function queueRemote(delay = 1500) {
+  if (!remote) return;
+  clearTimeout(remoteTimer);
+  remoteTimer = setTimeout(pushRemote, delay);
+}
+
+async function pushRemote() {
+  clearTimeout(remoteTimer);
+  const target = remote;
+  if (!target) return;
+  if (pumping) {
+    pumpAgain = true;
+    return;
+  }
+  pumping = true;
+  try {
+    do {
+      pumpAgain = false;
+      const main = mainJson();
+      if (main !== target.main) {
+        if (bytes(main) > DOC_LIMIT) throw { code: 'too_large' };
+        const savedAt = new Date().toISOString();
+        await withTimeout(target.mainRef.set({ app: 'GlowTalk', v: 1, writer: WRITER, savedAt, state: JSON.parse(main) }), 20000);
+        target.main = main;
+        target.seen = savedAt;
+      }
+      const keep = new Set();
+      for (const conversation of state.aiHist) {
+        keep.add(conversation.id);
+        const json = JSON.stringify(conversation);
+        if (target.conversations.get(conversation.id) === json || bytes(json) > DOC_LIMIT) continue;
+        lastAt = Math.max(Date.now(), lastAt + 1);
+        await withTimeout(target.collection.doc(conversation.id).set({ v: 1, at: lastAt, conversation: JSON.parse(json) }), 20000);
+        target.conversations.set(conversation.id, json);
+      }
+      for (const id of [...target.conversations.keys()]) {
+        if (keep.has(id)) continue;
+        await withTimeout(target.collection.doc(id).delete(), 20000);
+        target.conversations.delete(id);
+      }
+    } while (pumpAgain && remote === target);
+    target.retried = false;
+    unwarn(REMOTE_RETRY);
+    unwarn(REMOTE_FULL);
+    if (remote === target && !pumpAgain) writeLocal(UNSYNCED_KEY, null);
+  } catch (error) {
+    remoteFailed(error, target);
+  } finally {
+    pumping = false;
+  }
+}
+
+function remoteFailed(error, target) {
+  const code = error?.code;
+  if (['revoked', 'not_granted', 'capability_disabled', 'capability_removed'].includes(code)) {
+    if (remote === target) remote = null;
+    warn(REMOTE_GONE);
+  } else if (['quota_exceeded', 'too_large', 'invalid_argument'].includes(code)) {
+    warn(REMOTE_FULL);
+  } else if (!target.retried) {
+    target.retried = true;
+    queueRemote(2000 + Math.random() * 2000);
+  } else {
+    warn(REMOTE_RETRY);
+  }
+}
+
+async function readRemote(target) {
+  const [snap, list] = await withTimeout(Promise.all([target.mainRef.get(), target.collection.get()]), 10000);
+  const data = snap.exists ? snap.data() : null;
+  const conversations = list.docs.map(doc => doc.data())
+    .filter(item => item?.conversation && typeof item.conversation.id === 'string' && Array.isArray(item.conversation.turns))
+    .sort((a, b) => (a.at || 0) - (b.at || 0));
+  return {
+    savedAt: typeof data?.savedAt === 'string' ? data.savedAt : null,
+    state: data?.state && typeof data.state === 'object' && !Array.isArray(data.state) ? plain(data.state) : null,
+    conversations: conversations.map(item => plain(item.conversation)),
+    lastAt: conversations.reduce((max, item) => Math.max(max, Number(item.at) || 0), 0),
+  };
+}
+
+function useRemote(target, loaded) {
+  replaceState(hydrate({ ...loaded.state, aiHist: loaded.conversations }, dateKey()));
+  target.main = mainJson();
+  target.conversations = new Map(loaded.conversations.map(item => [item.id, JSON.stringify(item)]));
+  target.seen = loaded.savedAt;
+  lastAt = Math.max(lastAt, loaded.lastAt);
+}
+
+async function connectRemote() {
+  const [db, user] = await Promise.all([capability('db'), capability('user')]);
+  const uid = user ? await user.id().catch(() => null) : null;
+  if (!db || !uid) {
+    warn(REMOTE_OFF);
+    return;
+  }
+  const mainRef = db.doc('data/users/' + uid + '/state');
+  const target = {
+    mainRef, collection: mainRef.collection('conversations'),
+    main: null, conversations: new Map(), seen: null, retried: false,
+  };
+  let loaded;
+  try {
+    loaded = await readRemote(target);
+  } catch {
+    warn(REMOTE_LOAD);
+    return;
+  }
+  const unsynced = readLocal(UNSYNCED_KEY);
+  const localNewer = readLocal(STATE_KEY) && unsynced && unsynced.base === loaded.savedAt;
+  if (loaded.state && !localNewer) {
+    useRemote(target, loaded);
+  } else {
+    // アカウントにまだ記録がない（または、この端末の変更がまだ届いていない）。
+    target.conversations = new Map(loaded.conversations.map(item => [item.id, JSON.stringify(item)]));
+    target.seen = loaded.savedAt;
+    lastAt = Math.max(lastAt, loaded.lastAt);
+  }
+  remote = target;
+  syncDay();
+  queueRemote(0);
+}
+
+let refreshing = false;
+async function refreshRemote() {
+  const target = remote;
+  if (!target || refreshing || pumping) return;
+  refreshing = true;
+  try {
+    const loaded = await readRemote(target);
+    // 別の端末で保存された新しい記録があり、この端末に未保存の変更がなければ読み込む。
+    if (remote !== target || pumping || !loaded.state || loaded.savedAt === target.seen
+      || mainJson() !== target.main) return;
+    clearTimeout(saveTimer);
+    clearTimeout(remoteTimer);
+    useRemote(target, loaded);
+    writeLocal(STATE_KEY, state);
+    syncDay();
+    window.dispatchEvent(new Event('glowtalk-remote'));
+  } catch {
+    // 次に画面へ戻ったときに、もう一度確認する。
+  } finally {
+    refreshing = false;
+  }
+}
+
+export const ready = inArtifact ? connectRemote().catch(() => warn(REMOTE_LOAD)) : Promise.resolve();
 
 export function syncDay(date = dateKey()) {
   if (date !== state.day.date) {
@@ -385,7 +582,7 @@ async function audioWrite(apply) {
       apply(transaction.objectStore('audio'));
     });
   } catch {
-    warn('録音をブラウザに保存できません。録音の保存領域や空き容量を確認してください。');
+    if (!inArtifact) warn('録音をブラウザに保存できません。録音の保存領域や空き容量を確認してください。');
     throw new Error('録音を保存できませんでした。');
   }
 }
@@ -405,7 +602,7 @@ export async function getAudio(key) {
       request.onerror = () => reject(request.error);
     });
   } catch {
-    warn('録音を読み込めません。学習の記録は引き続き確認できます。');
+    if (!inArtifact) warn('録音を読み込めません。学習の記録は引き続き確認できます。');
     return null;
   }
 }
@@ -437,6 +634,11 @@ export async function exportBackup(includeAudio) {
     { type: 'application/json' });
   if (contents.size > BACKUP_LIMIT) throw new Error('バックアップが80MBを超えました。');
   return contents;
+}
+
+// 録音を含まないバックアップ（コピー用）。クリック直後に同期的に作る。
+export function backupText() {
+  return JSON.stringify({ app: 'GlowTalk', v: 1, state, audio: [] });
 }
 
 const has = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
@@ -555,10 +757,14 @@ function validateState(input) {
     && Object.entries(input.weak).every(([key, card]) => cardId(card.en) === key);
 }
 
-function applyState(replacement) {
+function replaceState(replacement) {
   clearTimeout(saveTimer);
   for (const key of Object.keys(state)) delete state[key];
   Object.assign(state, replacement);
+}
+
+function applyState(replacement) {
+  replaceState(replacement);
   syncDay();
   flush();
 }
@@ -589,7 +795,8 @@ export function validateBackup(contents) {
 }
 
 export async function importBackup({ replacement, audio }) {
-  if (audio.size || audioKeys(state).size) {
+  // claude.ai 版は録音を扱えないため、録音データは読み込まない。
+  if (!inArtifact && (audio.size || audioKeys(state).size)) {
     await audioWrite(store => {
       store.clear();
       for (const [key, blob] of audio) store.put(blob, key);
@@ -599,7 +806,11 @@ export async function importBackup({ replacement, audio }) {
 }
 
 export async function erase() {
-  if (audioKeys(state).size || globalThis.indexedDB) await audioWrite(store => store.clear());
+  try {
+    if (audioKeys(state).size || globalThis.indexedDB) await audioWrite(store => store.clear());
+  } catch (error) {
+    if (!inArtifact) throw error;
+  }
   Object.assign(device, freshDevice());
   applyState(freshState());
 }

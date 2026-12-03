@@ -2,13 +2,14 @@ import { AI_LEVELS, AI_ROLES, BENCHMARK, CATEGORIES, SCENARIOS } from './data.js
 import * as store from './store.js';
 import * as voice from './speech.js';
 import * as claude from './ai.js';
+import { inArtifact } from './env.js';
 
 const { state, device } = store;
 const screen = document.querySelector('#screen');
 const nav = document.querySelector('#nav');
 const toast = document.querySelector('#toast');
 const announcer = document.querySelector('#announcer');
-const ROUTES = { today: '今日', practice: '練習', ai: 'AI会話', review: '復習', records: '記録', settings: '設定' };
+const ROUTES = { today: '今日', practice: '練習', ai: 'AI会話', review: '復習', records: '記録', options: '設定' };
 const MODES = { script: '台本あり', japanese: '日本語だけ見て', audio: '音声だけで' };
 const DECKS = { all: 'すべて', standard: '標準フレーズ', weak: '苦手', mine: 'マイフレーズ', ai: 'AI添削' };
 const MILESTONES = [1, 30, 60, 90];
@@ -19,7 +20,7 @@ const paths = {
   ai: '<path d="M12 4c5 0 9 3 9 7.5s-4 7.5-9 7.5c-1.3 0-2.5-.2-3.6-.6L4 20l1.2-3.3C3.8 15.4 3 13.6 3 11.5 3 7 7 4 12 4Z"/><path d="M8 12h1m2.5 0h1m2.5 0h1"/>',
   review: '<path d="M5 5h12a2 2 0 0 1 2 2v13H7a2 2 0 0 1-2-2zm0 13a2 2 0 0 1 2-2h12M9 9h6m-6 3h4"/>',
   records: '<path d="M4 4v16h16M8 16v-3m5 3V9m5 7V6"/>',
-  settings: '<path d="m10 3-.6 2.2-2 .9-2-.9-2 3.5L5 10.3v2.4l-1.6 1.6 2 3.6 2.2-.9 2 .9.6 2.1h4l.6-2.1 2-.9 2.2.9 2-3.6-1.6-1.6v-2.4l1.6-1.6-2-3.5-2.2.9-2-.9L14 3z"/><circle cx="12" cy="11.5" r="3"/>',
+  options: '<path d="m10 3-.6 2.2-2 .9-2-.9-2 3.5L5 10.3v2.4l-1.6 1.6 2 3.6 2.2-.9 2 .9.6 2.1h4l.6-2.1 2-.9 2.2.9 2-3.6-1.6-1.6v-2.4l1.6-1.6-2-3.5-2.2.9-2-.9L14 3z"/><circle cx="12" cy="11.5" r="3"/>',
   check: '<path d="m5 12 4 4L19 6"/>',
   calendar: '<rect x="3.5" y="5.5" width="17" height="15" rx="2"/><path d="M7.5 3.5v4m9-4v4M4 10h16m-12 4h1m3 0h1m3 0h1m-9 3h1m3 0h1"/>',
   mic: '<rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/>',
@@ -56,7 +57,11 @@ const soundButton = (label, act, value) => button(label, act, { sym: 'play', val
 const stopButton = () => button('再生を停止', 'stop-audio', { sym: 'stop', kind: 'quiet' });
 const speechField = (name, label) => '<label class="field">' + esc(label) +
   '<input name="' + esc(name) + '" id="' + esc(name) + '" maxlength="2000" lang="en" autocapitalize="off" autocomplete="off" spellcheck="false"></label>';
-const inputHelp = () => voice.canRecognize() ? '' : '<p class="help">このブラウザでは音声認識を使えません。入力欄をお使いください。</p>';
+const DICTATION_TIP = '声で入力したいときは、キーボードの音声入力を使えます（iPhone・Android：キーボードのマイク／Mac：fnキーを2回／Windows：Windowsキー＋H）。';
+const inputHelp = () => inArtifact ? '<p class="help">' + esc(DICTATION_TIP) + '</p>'
+  : voice.canRecognize() ? '' : '<p class="help">このブラウザでは音声認識を使えません。入力欄をお使いください。</p>';
+// claude.ai 版ではマイクを使えないため、音声入力のボタンを出さない。
+const micButton = (label, act, options) => inArtifact ? '' : button(label, act, options);
 const audioHelp = () => voice.canSpeak() ? '' : '<p class="help">英語の読み上げ音声がありません。英文を見て練習できます。</p>';
 const dateLabel = date => new Intl.DateTimeFormat('ja-JP', {
   month: 'long', day: 'numeric', weekday: 'short',
@@ -96,6 +101,9 @@ let loadedAudio = new Map();
 let timingLast = Date.now();
 let timingSeconds = 0;
 let settingsBusy = false;
+let started = false;
+let confirmation = null;
+let copiedBackup = '';
 
 function tell(message) {
   toast.textContent = message;
@@ -141,10 +149,12 @@ function go(destination) {
 }
 
 function onRoute() {
-  const raw = location.hash.slice(1);
-  if (raw === 'main' && route) return;
+  if (!started) return;
+  const hash = location.hash.slice(1);
+  if (hash === 'main' && route) return;
+  const raw = hash === 'settings' ? 'options' : hash;
   const next = Object.prototype.hasOwnProperty.call(ROUTES, raw) ? raw : 'today';
-  if (raw !== next) history.replaceState(null, '', '#' + next);
+  if (hash !== next) history.replaceState(null, '', '#' + next);
   if (next === route) return;
   const previous = route;
   tick();
@@ -157,6 +167,10 @@ function onRoute() {
   }
   if (previous === 'review') reviewSession = null;
   if (previous === 'records') historyId = null;
+  if (previous === 'options') {
+    confirmation = null;
+    copiedBackup = '';
+  }
   if (previous === 'ai' && aiView === 'history') {
     aiView = 'menu';
     historyId = null;
@@ -188,12 +202,13 @@ function render() {
   for (const element of screen.querySelectorAll('audio')) element.pause();
   screen.innerHTML = '<div class="view">' + ({
     today: todayView, practice: practicePage, ai: aiPage, review: reviewPage, records: recordsPage,
-    settings: settingsPage,
+    options: settingsPage,
   }[route])() + '</div>';
   drawNav();
   refreshWarnings();
   document.querySelector('#header-date').textContent = dateLabel(store.dateKey());
-  document.documentElement.dataset.theme = device.theme;
+  // claude.ai 版では、claude.ai 側のライト・ダーク設定に合わせる。
+  if (!inArtifact) document.documentElement.dataset.theme = device.theme;
   if (action) {
     const next = [...screen.querySelectorAll('[data-act]')]
       .find(element => element.dataset.act === action && element.dataset.val === value);
@@ -228,7 +243,7 @@ function todayView() {
       Math.min(goal, day.review.length) + ' / ' + goal + '枚', reviewDone, 'today-review'],
     ['sparkle', 'AI会話', 'ボーナス・自由に会話を練習', Math.min(day.ai, 5) + ' / 5往復', day.ai >= 5, 'today-ai'],
   ];
-  const completedNow = day.done && [30, 60, 90].includes(curDay);
+  const completedNow = day.done && [30, 60, 90].includes(curDay) && !inArtifact;
   return '<section class="hero" aria-labelledby="today-title">' + heroArt +
     '<span class="pill">Day ' + esc(curDay) + ' / 90　·　第' + esc(Math.ceil(curDay / 30)) + '期　·　第' + esc(lesson.week) + '週</span>' +
     '<h1 id="today-title">' + esc(greeting + (state.settings.name ? '、' + state.settings.name + 'さん' : '')) + '</h1>' +
@@ -293,7 +308,7 @@ function practiceMenu() {
       ['ai', 'ロールプレイ', '日常やサロンの場面を、相手役と練習する。', 'talk-list', '場面を選ぶ'],
       ['calendar', '90日カリキュラム', 'その日のメニューをカレンダーで選ぶ。', 'open-calendar', 'カレンダーを開く'],
       ['mic', '成長の聞き比べ録音', '同じ3文を録音して、節目ごとの声を聞く。', 'open-bench', '録音・聞き比べ'],
-    ].map(([symbol, title, sub, act, label]) => '<section class="panel stack"><span class="icon-box">' + icon(symbol) +
+    ].filter(([, , , act]) => !inArtifact || act !== 'open-bench').map(([symbol, title, sub, act, label]) => '<section class="panel stack"><span class="icon-box">' + icon(symbol) +
       '</span><div><h2>' + esc(title) + '</h2><p class="help">' + esc(sub) + '</p></div><div>' +
       button(label, act, { kind: 'primary' }) + '</div></section>').join('') + '</div>';
 }
@@ -338,12 +353,13 @@ function shadowPage() {
     '<div class="actions">' + button(activeCapture?.kind === 'shadow' ? '録音中…' : voice.canRecord() ? 'シャドーイング開始' : 'お手本だけ再生',
       'shadow-record', { sym: 'mic', disabled: activeCapture?.kind === 'shadow' || (!voice.canSpeak() && !voice.canRecord()) }) +
     (activeCapture?.kind === 'shadow' ? button('録音を停止', 'stop-capture') : '') + '</div>' +
-    (!voice.canRecord() ? '<p class="help">このブラウザでは録音を使えません。</p>' : '') +
-    (key ? audioTag(key, '自分の録音') + '<div>' + soundButton('お手本と交互に再生', 'shadow-alternate') + '</div>' : '') +
+    (!voice.canRecord() ? '<p class="help">' + (inArtifact ? 'claude.ai 版では録音できません。お手本に合わせて声を重ねましょう。'
+      : 'このブラウザでは録音を使えません。') + '</p>' : '') +
+    (key && !inArtifact ? audioTag(key, '自分の録音') + '<div>' + soundButton('お手本と交互に再生', 'shadow-alternate') + '</div>' : '') +
     '</section></div><section class="panel stack"><h2>③ リピート採点</h2>' +
     '<p class="help">お手本を聞き終えてから、ひとりで言ってみましょう。</p>' +
     (session.result ? scoreView(session.result) : session.graded ? '<p class="success-text">自己評価で練習を記録しました。</p>' : '') +
-    '<div class="actions">' + button('音声で採点', 'shadow-mic', { sym: 'mic', disabled: !voice.canRecognize() || Boolean(activeCapture) }) +
+    '<div class="actions">' + micButton('音声で採点', 'shadow-mic', { sym: 'mic', disabled: !voice.canRecognize() || Boolean(activeCapture) }) +
     button('言えた（自己評価）', 'shadow-self', { disabled: Boolean(activeCapture) }) + '</div>' + inputHelp() +
     '<form class="form" data-form="shadow">' + speechField('shadow-input', 'キーボードで英文を入力') +
     '<div><button class="button" type="submit">入力して採点</button></div></form>' +
@@ -383,7 +399,7 @@ function talkPage() {
       (session.mode === 'audio' && voice.canSpeak() ? filter('相手の台本を表示', 'show-partner', '', showPartner) : '') +
       (playing ? stopButton() : '') + button('次の行へ', 'talk-next', { kind: 'primary', disabled: playing }) + '</div>' :
       (result ? scoreView(result) : '') + (session.graded && !result ? '<p class="success-text">自己評価で記録しました。</p>' : '') +
-      '<div class="actions">' + button('音声で答える', 'talk-mic', { sym: 'mic', disabled: !voice.canRecognize() || playing }) +
+      '<div class="actions">' + micButton('音声で答える', 'talk-mic', { sym: 'mic', disabled: !voice.canRecognize() || playing }) +
       button('言えた（自己評価）', 'talk-self') +
       (session.graded || showTarget ? soundButton('お手本を再生', 'talk-example') : '') +
       (session.mode !== 'script' && voice.canSpeak() ? filter('英文を表示', 'show-target', '', showTarget) : '') + '</div>' + inputHelp() +
@@ -492,7 +508,7 @@ function reviewCardView() {
       button('もう一度', 'card-grade', { value: 'again' }) + button('むずかしい', 'card-grade', { value: 'hard' }) +
       button('かんたん', 'card-grade', { value: 'easy', kind: 'primary' }) + '</div>' :
       '<div class="actions">' + button('答えを表示', 'card-reveal', { kind: 'primary' }) +
-      button('音声で答える', 'card-mic', { sym: 'mic', disabled: !voice.canRecognize() }) +
+      micButton('音声で答える', 'card-mic', { sym: 'mic', disabled: !voice.canRecognize() }) +
       button('言えた（自己評価）', 'card-reveal') + '</div>' +
       '<details><summary>キーボードで答える</summary><form class="form" data-form="review">' +
       speechField('review-input', '英文') + '<div><button type="submit" class="button">入力して採点</button></div></form></details>' +
@@ -538,8 +554,8 @@ function recordsPage() {
     '<section class="panel stack" id="daily-log">' + logDetails(logDate || today) + '</section>' +
     '<section class="panel stack"><h2>マイルストーン</h2><div class="actions">' +
     MILESTONES.filter(day => day !== 1).map(day => '<span class="pill ' + (state.daysDone[day] ? 'good' : 'subtle') + '">' +
-      esc('Day ' + day + (state.daysDone[day] ? ' 達成 ' + state.daysDone[day] : ' 未達成')) + '</span>').join('') + '</div><div>' +
-    button('成長の聞き比べ録音', 'open-bench', { sym: 'mic' }) + '</div></section>' +
+      esc('Day ' + day + (state.daysDone[day] ? ' 達成 ' + state.daysDone[day] : ' 未達成')) + '</span>').join('') + '</div>' +
+    (inArtifact ? '' : '<div>' + button('成長の聞き比べ録音', 'open-bench', { sym: 'mic' }) + '</div>') + '</section>' +
     '<section class="panel"><h2 class="section-head">AI会話の履歴</h2>' + historyRows(30) + '</section>';
 }
 
@@ -604,23 +620,39 @@ function aiPage() {
   if (aiView === 'translate') return phrasesPage();
   if (aiView === 'chat' && aiConversation) return conversationPage();
   return heading('AI会話', '美容や日常の場面で、英語のやりとりを練習できます。') +
-    (!device.ai.key ? '<p class="notice">設定でAPIキーを入れると使えます。 <a href="#settings">設定を開く</a></p>' : '') +
+    aiNotice() +
     '<section class="panel stack"><h2>会話を始める</h2><form class="form" data-form="ai-start">' +
     select('相手役', 'ai-role', AI_ROLES.map(item => [item.id, item.title]), aiRole) +
     '<p class="help">' + esc(AI_ROLES.find(item => item.id === aiRole).sub) + '</p>' +
     (aiRole === 'custom' ? '<label class="field">シチュエーションを日本語で入力<textarea name="custom" id="ai-custom" required maxlength="2000">' +
       esc(aiCustom) + '</textarea></label>' : '') +
     select('英語のレベル', 'ai-level', AI_LEVELS.map(item => [item.id, item.title + '（' + item.range + '）']), aiLevel) +
-    '<p class="help">会話は8往復ほどを目安に進みます。</p>' + aiStatus() +
-    '<div><button class="button primary" type="submit"' + (!device.ai.key || aiPending ? ' disabled' : '') +
+    '<p class="help">会話は8往復ほどを目安に進みます。' +
+    (inArtifact ? '初めて「会話を始める」を押したときに、このページがClaudeを使うことの許可を確認する画面が出ます。' : '') + '</p>' + aiStatus() +
+    '<div><button class="button primary" type="submit"' + (!claude.ready() || aiPending ? ' disabled' : '') +
     '>会話を始める</button></div></form></section><section class="panel spread"><div><h2>マイフレーズ＋AI英訳</h2>' +
     '<p class="help">言いたいことを英語にして、復習カードに保存できます。</p></div>' + button('フレーズを作る', 'open-phrases') +
     '</section><section class="panel"><h2 class="section-head">最近の会話</h2>' + historyRows(5) + '</section>';
 }
 
 function aiStatus() {
-  return aiPending ? '<p class="notice" role="status">Claudeからの返答を待っています…</p>' :
-    aiError ? '<p class="notice error" role="alert">' + esc(aiError) + '</p>' : '';
+  if (aiPending) {
+    return '<div class="notice stack compact" role="status"><p>Claudeからの返答を待っています…' +
+      (inArtifact && !claude.answered() ? '<br>初めて使うときは、このページがClaudeを使うことの許可を確認する画面が出ます。' : '') +
+      '</p>' + (inArtifact ? '<div>' + button('中止', 'ai-cancel', { kind: 'quiet' }) + '</div>' : '') + '</div>';
+  }
+  return aiError ? '<p class="notice error" role="alert">' + esc(aiError) + '</p>' : '';
+}
+
+function aiNotice() {
+  if (claude.ready()) return '';
+  const text = {
+    api: '設定でAPIキーを入れると使えます。 <a href="#options">設定を開く</a>',
+    checking: 'Claudeとの接続を確認しています…',
+    off: 'この表示ではAI機能を使えません。claude.ai にサインインした状態で開くと使えます。',
+    denied: 'Claudeの利用が許可されていないため、この表示ではAI機能を使えません。',
+  }[claude.status()];
+  return '<p class="notice">' + text + '</p>';
 }
 
 function transcript(conversation, interactive = false) {
@@ -655,10 +687,10 @@ function conversationPage() {
     (!end && !conversation.review ? '<form class="form reply-form" data-form="ai-reply"><label class="field">英語で返信する' +
       '<textarea name="reply" id="ai-reply" required maxlength="2000" lang="en"' + (aiPending ? ' readonly' : '') + '>' +
       esc(aiDraft) + '</textarea></label><div class="actions">' +
-      '<button type="submit" class="button primary"' + (aiPending || !device.ai.key ? ' disabled' : '') + '>送信</button>' +
-      button('マイクで入力', 'ai-mic', { disabled: !voice.canRecognize() || aiPending, sym: 'mic' }) + '</div>' + inputHelp() + '</form>' : '') +
+      '<button type="submit" class="button primary"' + (aiPending || !claude.ready() ? ' disabled' : '') + '>送信</button>' +
+      micButton('マイクで入力', 'ai-mic', { disabled: !voice.canRecognize() || aiPending, sym: 'mic' }) + '</div>' + inputHelp() + '</form>' : '') +
     '<div class="actions">' + (!conversation.review ? button('会話を終えてレビュー', 'ai-review',
-      { kind: end ? 'primary' : '', disabled: aiPending || !device.ai.key }) : '') +
+      { kind: end ? 'primary' : '', disabled: aiPending || !claude.ready() }) : '') +
     button('AI会話のメニューに戻る', 'ai-home', { disabled: aiPending }) + '</div></section>';
 }
 
@@ -690,8 +722,8 @@ function phrasesPage() {
   return heading('マイフレーズ＋AI英訳') + '<div class="columns">' +
     '<section class="panel stack"><h2>AIで英訳</h2><form class="form" data-form="translate">' +
     '<label class="field">言いたいことを日本語で入力<textarea id="translate-input" name="japanese" required maxlength="2000">' + esc(translationInput) +
-    '</textarea></label>' + (!device.ai.key ? '<p class="help">AI英訳を使うには<a href="#settings">設定</a>でAPIキーを入れてください。</p>' : '') +
-    '<div><button class="button primary" type="submit"' + (!device.ai.key || aiPending ? ' disabled' : '') + '>英訳する</button></div></form>' +
+    '</textarea></label>' + aiNotice() +
+    '<div><button class="button primary" type="submit"' + (!claude.ready() || aiPending ? ' disabled' : '') + '>英訳する</button></div></form>' +
     aiStatus() + translationOptions.map((item, index) => '<div class="fix stack compact"><p class="english" lang="en">' +
       esc(item.en) + '</p><p class="help">' + esc(item.nuance_ja) + '</p><div>' +
       button('復習に追加', 'save-translation', { value: index }) + '</div></div>').join('') +
@@ -720,10 +752,26 @@ function settingsPage() {
     esc(settings.speed) + '"></label>' +
     '<label class="check"><input name="autoSpeak" type="checkbox"' + (settings.autoSpeak ? ' checked' : '') + '>AIの返答を自動で読み上げる</label>' +
     '<label class="check"><input name="showJa" type="checkbox"' + (settings.showJa ? ' checked' : '') + '>AIの返答の和訳を表示する</label>' +
-    select('テーマ', 'theme', [['auto', '自動'], ['light', 'ライト'], ['dark', 'ダーク']], device.theme) +
+    (inArtifact ? '' : select('テーマ', 'theme', [['auto', '自動'], ['light', 'ライト'], ['dark', 'ダーク']], device.theme)) +
     '<label class="field">1日の新規カード上限<input name="newLimit" type="number" min="0" max="100" step="1" required value="' +
     esc(settings.newLimit) + '"></label><div><button class="button primary" type="submit">学習設定を保存</button></div></form></section>' +
-    '<section class="panel stack"><h2>Claude API</h2><p class="help">APIキーはこのブラウザ内に保存され、バックアップには含まれません。共用端末では使用をお控えください。</p>' +
+    (inArtifact ? planSection() : apiSection()) + '</div>' + dataSection();
+}
+
+function planSection() {
+  const status = {
+    checking: '確認しています…', ready: '使えます', off: 'この表示では使えません（claude.ai にサインインして開いてください）',
+    denied: 'Claudeの利用が許可されていないため使えません',
+  }[claude.status()];
+  return '<section class="panel stack"><h2>Claude（AI機能）</h2>' +
+    '<p class="help">claude.ai 版では、あなたのClaudeのプランでAIが動きます。APIキーや料金の設定は要りません（プランの利用上限にはカウントされます）。</p>' +
+    '<p class="help">初めてAIを使うときに、このページがClaudeを使うことの許可を確認する画面が出ます。</p>' +
+    '<p class="help">Claudeには練習で使う会話文・場面設定・英訳の入力を送信します。学習記録は送信しません。</p>' +
+    '<div class="notice">AI機能：' + esc(status) + '</div></section>';
+}
+
+function apiSection() {
+  return '<section class="panel stack"><h2>Claude API</h2><p class="help">APIキーはこのブラウザ内に保存され、バックアップには含まれません。共用端末では使用をお控えください。</p>' +
     '<p class="help">Claudeには練習で使う会話文・場面設定・英訳の入力を送信します。録音や学習記録は送信しません。</p>' +
     '<p><a href="https://console.anthropic.com/" target="_blank" rel="noopener noreferrer">AnthropicでAPIキーを発行する</a></p>' +
     '<form class="form" data-form="api-settings"><label class="field">APIキー<input name="apiKey" id="api-key" type="password" autocomplete="off" maxlength="500"' +
@@ -734,13 +782,40 @@ function settingsPage() {
     button('キーを削除', 'delete-key', { disabled: !device.ai.key || aiPending }) + '</div></form>' +
     '<div class="notice tabular">今日の利用 ' + esc(device.ai.usage.calls) + ' / ' + esc(device.ai.limit) +
     '回　·　概算 ' + esc(claude.estimate().toFixed(5)) + ' USD</div><div>' +
-    button('接続テスト', 'test-api', { disabled: !device.ai.key || aiPending }) + '</div>' + aiStatus() + '</section></div>' +
-    '<section class="panel stack"><h2>データ</h2><p class="help">データはブラウザ（およびホーム画面アプリ）ごとに保存されます。iOSのSafariとホーム画面版では、別々に保存されます。</p>' +
-    '<label class="check"><input type="checkbox" id="with-audio">バックアップに録音を含める</label><div class="actions">' +
-    button('バックアップを書き出す', 'export', { disabled: settingsBusy }) +
+    button('接続テスト', 'test-api', { disabled: !device.ai.key || aiPending }) + '</div>' + aiStatus() + '</section>';
+}
+
+const CONFIRMATIONS = {
+  import: ['現在の学習データ' + (inArtifact ? '' : 'と録音') + 'を、バックアップの内容で置き換えますか？', '置き換える'],
+  erase: [inArtifact ? 'Claudeアカウントに保存された学習記録と設定を消去しますか？' : 'このブラウザの学習記録・録音・設定・APIキーを消去しますか？', '消去する'],
+  erase2: ['消去すると、バックアップがないデータは元に戻せません。本当に消去しますか？', '本当に消去する'],
+};
+
+function confirmView() {
+  if (!confirmation) return '';
+  const [message, label] = CONFIRMATIONS[confirmation.kind];
+  return '<div class="notice stack compact" role="alertdialog" aria-labelledby="confirm-text"><p id="confirm-text"><strong>' + esc(message) +
+    '</strong></p><div class="actions">' + button(label, 'confirm-yes', { kind: 'danger', disabled: settingsBusy }) +
+    button('やめる', 'confirm-no', { disabled: settingsBusy }) + '</div></div>';
+}
+
+function dataSection() {
+  return '<section class="panel stack"><h2>データ</h2>' + (inArtifact ?
+    '<p class="help">学習の記録はClaudeアカウントに保存されます。同じアカウントなら、スマホやパソコンなど別の端末でも続きから練習できます。</p>' +
+    '<p class="help">ブラウザ版（ホーム画面アプリ）とは記録が別です。移したいときは、バックアップのコピーと読み込みを使ってください。claude.ai 版では録音は読み込まれません。</p>' :
+    '<p class="help">データはブラウザ（およびホーム画面アプリ）ごとに保存されます。iOSのSafariとホーム画面版では、別々に保存されます。</p>' +
+    '<label class="check"><input type="checkbox" id="with-audio">バックアップに録音を含める</label>') +
+    '<div class="actions">' +
+    (inArtifact ? button('バックアップをコピー', 'copy-backup', { disabled: settingsBusy })
+      : button('バックアップを書き出す', 'export', { disabled: settingsBusy })) +
     button('バックアップから読み込む', 'pick-backup', { disabled: settingsBusy }) +
     '<input type="file" id="backup-file" accept=".json,application/json" hidden>' +
-    button('全データを消去', 'erase', { kind: 'danger', disabled: settingsBusy || aiPending }) + '</div></section>';
+    button('全データを消去', 'erase', { kind: 'danger', disabled: settingsBusy || aiPending }) + '</div>' + confirmView() +
+    (copiedBackup ? '<label class="field">バックアップの内容（全選択してコピーし、メモなどに保存してください）' +
+      '<textarea id="backup-copy" readonly rows="5">' + esc(copiedBackup) + '</textarea></label>' : '') +
+    '<details><summary>コピーしたバックアップを貼り付けて読み込む</summary><div class="form">' +
+    '<label class="field">バックアップの内容<textarea id="backup-text" rows="5" spellcheck="false" autocomplete="off"></textarea></label>' +
+    '<div>' + button('貼り付けた内容を読み込む', 'paste-backup', { disabled: settingsBusy }) + '</div></div></details></section>';
 }
 
 function setPractice(view) {
@@ -1037,11 +1112,13 @@ async function withAI(work, completed) {
     const result = await work();
     completed(result, route === context);
   } catch (error) {
-    if (route === context) aiError = error.message;
+    if (error.cancelled) tell('Claudeへの問い合わせを中止しました。');
+    // AI機能が使えなくなったときは、画面上部の案内だけを出す。
+    else if (route === context) aiError = claude.ready() ? error.message : '';
     else tell(error.message);
   } finally {
     aiPending = false;
-    if (route === context || route === 'settings' || route === 'ai') render();
+    if (route === context || route === 'options' || route === 'ai') render();
     else drawNav();
   }
 }
@@ -1257,9 +1334,18 @@ const actions = {
     tell('APIキーを削除しました。');
   },
   'test-api': () => withAI(claude.testConnection, () => tell('Claudeに接続できました。')),
+  'ai-cancel': () => claude.cancel(),
   export: exportData,
+  'copy-backup': copyBackup,
   'pick-backup': () => document.querySelector('#backup-file').click(),
+  'paste-backup': () => {
+    const text = document.querySelector('#backup-text')?.value.trim();
+    if (!text) { tell('バックアップの内容を貼り付けてください。'); return; }
+    return prepareImport(text);
+  },
   erase: eraseData,
+  'confirm-yes': confirmYes,
+  'confirm-no': () => { confirmation = null; render(); },
 };
 
 const forms = {
@@ -1322,7 +1408,7 @@ const forms = {
     state.settings.autoSpeak = data.has('autoSpeak');
     state.settings.showJa = data.has('showJa');
     state.settings.newLimit = Number(data.get('newLimit'));
-    device.theme = data.get('theme');
+    if (data.has('theme')) device.theme = data.get('theme');
     store.syncDay();
     store.flush();
     render();
@@ -1375,36 +1461,92 @@ function resetAfterDataChange() {
   render();
 }
 
+function copyBackup() {
+  if (settingsBusy) return;
+  // クリックの直後にコピーする必要があるため、バックアップは同期的に作る。
+  const text = store.backupText();
+  let request;
+  try {
+    request = navigator.clipboard?.writeText(text);
+  } catch {
+    request = null;
+  }
+  const fallback = () => {
+    copiedBackup = text;
+    render();
+    const area = document.querySelector('#backup-copy');
+    area?.focus();
+    area?.select();
+    tell('自動でコピーできませんでした。表示された内容を全選択してコピーしてください。');
+  };
+  if (!request) { fallback(); return; }
+  return request.then(() => {
+    copiedBackup = '';
+    render();
+    tell('バックアップをコピーしました。メモなどに貼り付けて保存してください。');
+  }, fallback);
+}
+
 async function importData(file) {
   if (!file || settingsBusy) return;
   if (file.size > store.BACKUP_LIMIT) { tell('80MBを超えるバックアップは読み込めません。'); return; }
-  settingsBusy = true;
   try {
-    const valid = store.validateBackup(await file.text());
-    if (!window.confirm('現在の学習データと録音をバックアップの内容で置き換えますか？')) return;
-    await store.importBackup(valid);
-    resetAfterDataChange();
-    tell('バックアップを読み込みました。');
-  } catch (error) {
-    tell(error.message);
+    await prepareImport(await file.text());
   } finally {
-    settingsBusy = false;
-    if (route === 'settings') render();
+    const input = document.querySelector('#backup-file');
+    if (input) input.value = '';
   }
 }
 
-async function eraseData() {
-  if (settingsBusy || aiPending) return;
-  if (!window.confirm('このブラウザの学習記録・録音・設定・APIキーを消去しますか？')) return;
-  if (!window.confirm('消去すると、バックアップがないデータは元に戻せません。本当に消去しますか？')) return;
-  settingsBusy = true;
+function prepareImport(text) {
+  if (settingsBusy) return;
   try {
-    await store.erase();
-    resetAfterDataChange();
-    tell('全データを消去しました。');
+    confirmation = { kind: 'import', valid: store.validateBackup(text) };
+  } catch (error) {
+    confirmation = null;
+    tell(error.message);
+  }
+  render();
+  screen.querySelector('[data-act="confirm-yes"]')?.focus();
+}
+
+function eraseData() {
+  if (settingsBusy || aiPending) return;
+  confirmation = { kind: 'erase' };
+  render();
+  screen.querySelector('[data-act="confirm-yes"]')?.focus();
+}
+
+async function confirmYes() {
+  const current = confirmation;
+  if (!current || settingsBusy) return;
+  if (current.kind === 'erase') {
+    confirmation = { kind: 'erase2' };
+    render();
+    screen.querySelector('[data-act="confirm-no"]')?.focus();
+    return;
+  }
+  if (current.kind === 'erase2' && aiPending) return;
+  settingsBusy = true;
+  render();
+  try {
+    if (current.kind === 'import') {
+      await store.importBackup(current.valid);
+      confirmation = null;
+      resetAfterDataChange();
+      tell('バックアップを読み込みました。');
+    } else {
+      await store.erase();
+      confirmation = null;
+      resetAfterDataChange();
+      tell('全データを消去しました。');
+    }
+  } catch (error) {
+    confirmation = null;
+    tell(error.message || '操作を完了できませんでした。');
   } finally {
     settingsBusy = false;
-    if (route === 'settings') render();
+    if (route === 'options') render();
   }
 }
 
@@ -1464,6 +1606,22 @@ document.querySelector('.skip').addEventListener('click', event => {
 });
 window.addEventListener('hashchange', onRoute);
 window.addEventListener('glowtalk-warning', refreshWarnings);
+// 入力中の文字とカーソル位置を保ったまま、画面を描き直す。
+function refreshView() {
+  if (!route || activeCapture || activeListening) return;
+  const input = document.activeElement;
+  if (screen.contains(input) && input.matches('input[type="text"], input:not([type]), textarea')) {
+    const { id, value, selectionStart, selectionEnd } = input;
+    render();
+    const restored = id && document.getElementById(id);
+    if (restored) {
+      restored.value = value;
+      restored.focus({ preventScroll: true });
+      restored.setSelectionRange(selectionStart, selectionEnd);
+    }
+  } else render();
+}
+
 window.addEventListener('glowtalk-voices', () => {
   const select = document.querySelector('#settings-voice');
   if (select) {
@@ -1471,19 +1629,16 @@ window.addEventListener('glowtalk-voices', () => {
     select.innerHTML = voiceOptions().map(([value, label]) => option(value, label, current)).join('');
     return;
   }
-  if (route && !activeCapture && !activeListening) {
-    const input = document.activeElement;
-    if (screen.contains(input) && input.matches('input[type="text"], input:not([type]), textarea')) {
-      const { id, value, selectionStart, selectionEnd } = input;
-      render();
-      const restored = id && document.getElementById(id);
-      if (restored) {
-        restored.value = value;
-        restored.focus({ preventScroll: true });
-        restored.setSelectionRange(selectionStart, selectionEnd);
-      }
-    } else render();
-  }
+  refreshView();
+});
+window.addEventListener('glowtalk-ai', () => {
+  if (route === 'ai' || route === 'options') refreshView();
+});
+window.addEventListener('glowtalk-remote', () => {
+  if (!route) return;
+  confirmation = null;
+  resetAfterDataChange();
+  tell('ほかの端末で練習した記録を読み込みました。');
 });
 document.addEventListener('visibilitychange', () => {
   tick();
@@ -1528,5 +1683,9 @@ async function registerWorker() {
   }
 }
 
-onRoute();
-registerWorker();
+store.ready.then(() => {
+  started = true;
+  onRoute();
+  // claude.ai のページでは Service Worker（オフライン用）を使えない。
+  if (!inArtifact) registerWorker();
+});

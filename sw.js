@@ -1,10 +1,10 @@
 const scope = new URL(self.registration.scope);
 const prefix = 'glowtalk-' + scope.pathname + '-v';
-const version = 2;
+const version = 3;
 const cacheName = prefix + version;
 const entry = new URL('./index.html', scope).href;
 const files = [
-  './index.html', './css/style.css', './js/data.js', './js/store.js', './js/speech.js',
+  './index.html', './css/style.css', './js/env.js', './js/data.js', './js/store.js', './js/speech.js',
   './js/ai.js', './js/app.js', './manifest.webmanifest', './icons/icon.svg',
   './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png',
 ];
